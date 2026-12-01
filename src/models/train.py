@@ -230,6 +230,9 @@ class ModelTrainer:
         # Minimum training window = 70 % of data; validation folds cover remaining 30 %
         min_train = int(n * 0.7)
         fold_size = (n - min_train) // n_splits
+        if fold_size <= 0:
+            logger.warning("Dataset too small (%d rows) for %d-fold CV; skipping CV.", n, n_splits)
+            return []
 
         results: list[dict[str, Any]] = []
 

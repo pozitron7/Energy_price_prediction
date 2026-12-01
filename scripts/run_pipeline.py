@@ -29,7 +29,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import text
@@ -61,6 +61,11 @@ logging.basicConfig(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 logger = logging.getLogger("pipeline")
+
+
+def _utc_today() -> date:
+    """Return the current calendar date in UTC."""
+    return datetime.now(timezone.utc).date()
 
 
 def _table_count(engine, table_name: str) -> int:
@@ -112,7 +117,8 @@ def transform(engine) -> None:
     """Build / refresh the feature fact table."""
     if _table_count(engine, "raw_energy_prices") == 0:
         logger.warning("raw_energy_prices is empty. Ingesting last 30 days first...")
-        ingest(engine, date.today() - timedelta(days=30), date.today())
+        today = _utc_today()
+        ingest(engine, today - timedelta(days=30), today)
 
     logger.info("=== TRANSFORM: building feature table ===")
     fe = FeatureEngineer()
@@ -130,7 +136,14 @@ def train(engine) -> dict:
     logger.info("=== TRAIN: XGBoost model v%s ===", MODEL_VERSION)
     trainer = ModelTrainer(model_path=MODEL_PATH, model_version=MODEL_VERSION)
     metrics = trainer.run(engine)
-    logger.info("Training metrics: %s", metrics)
+    summary = {
+        "cv_mean_mae": metrics.get("cv_mean_mae"),
+        "cv_mean_rmse": metrics.get("cv_mean_rmse"),
+        "n_cv_folds": len(metrics.get("cv_results", [])),
+        "model_version": metrics.get("model_version"),
+        "model_path": metrics.get("model_path"),
+    }
+    logger.info("Training summary: %s", summary)
     return metrics
 
 
@@ -138,7 +151,8 @@ def predict(engine) -> None:
     """Generate Day-Ahead predictions for tomorrow."""
     if _table_count(engine, "raw_energy_prices") == 0:
         logger.warning("raw_energy_prices is empty. Ingesting last 30 days first...")
-        ingest(engine, date.today() - timedelta(days=30), date.today())
+        today = _utc_today()
+        ingest(engine, today - timedelta(days=30), today)
         transform(engine)
 
     if not MODEL_PATH.exists():
@@ -146,25 +160,28 @@ def predict(engine) -> None:
         train(engine)
 
     logger.info("=== PREDICT: Day-Ahead for tomorrow ===")
-    tomorrow = date.today() + timedelta(days=1)
+    tomorrow = _utc_today() + timedelta(days=1)
 
-    # Fetch weather forecast for tomorrow (all locations)
+    # Fetch weather forecast for tomorrow (all locations, with graceful fallback)
     weather = WeatherClient()
-    forecast_dfs = []
-    for loc in WEATHER_LOCATIONS:
-        df_fc = weather.fetch_forecast(loc, days_ahead=3)
-        forecast_dfs.append(df_fc)
+    forecast_df = weather.fetch_forecast_all_locations(WEATHER_LOCATIONS, days_ahead=3)
 
     import pandas as pd
-    forecast_df = pd.concat(forecast_dfs, ignore_index=True)
 
-    # Load recent prices for lag features
+    # Load recent prices for lag features (prefer real day_ahead; fallback to synthetic)
     with engine.connect() as conn:
         last_prices = pd.read_sql(
             text("SELECT timestamp_utc, price_eur_mwh FROM raw_energy_prices "
+                 "WHERE market_type = 'day_ahead' "
                  "ORDER BY timestamp_utc DESC LIMIT 200"),
             conn,
         )
+        if last_prices.empty:
+            last_prices = pd.read_sql(
+                text("SELECT timestamp_utc, price_eur_mwh FROM raw_energy_prices "
+                     "ORDER BY timestamp_utc DESC LIMIT 200"),
+                conn,
+            )
 
     predictor = PricePredictor(model_path=MODEL_PATH, model_version=MODEL_VERSION)
     predictions = predictor.run(engine, forecast_df, last_prices)
@@ -216,13 +233,13 @@ def main() -> None:
     parser.add_argument(
         "--start-date",
         type=date.fromisoformat,
-        default=date.today() - timedelta(days=INITIAL_HISTORY_DAYS),
+        default=_utc_today() - timedelta(days=INITIAL_HISTORY_DAYS),
         help="Start date for historical ingest (YYYY-MM-DD)",
     )
     parser.add_argument(
         "--end-date",
         type=date.fromisoformat,
-        default=date.today(),
+        default=_utc_today(),
         help="End date for historical ingest (YYYY-MM-DD)",
     )
     args = parser.parse_args()

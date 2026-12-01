@@ -160,14 +160,14 @@ class Backtester:
         if start_date is not None:
             start_str = start_date.isoformat()
             where_parts_a.append("AND timestamp_utc >= :start_date")
-            where_parts_p.append("AND timestamp_utc >= :start_date")
+            where_parts_p.append("AND target_timestamp_utc >= :start_date")
             params["start_date"] = start_str
 
         if end_date is not None:
             # Include the full end day by going up to the end of that day
             end_str = f"{end_date.isoformat()}T23:59:59"
             where_parts_a.append("AND timestamp_utc <= :end_date")
-            where_parts_p.append("AND timestamp_utc <= :end_date")
+            where_parts_p.append("AND target_timestamp_utc <= :end_date")
             params["end_date"] = end_str
 
         sql_a = _SQL_ACTUALS.format(where_clauses="\n  ".join(where_parts_a))
@@ -231,9 +231,13 @@ class Backtester:
         """
         if actuals_df is None or predictions_df is None:
             actuals_df, predictions_df = self.load_data()
+        a_df = actuals_df.copy()
+        p_df = predictions_df.copy()
+        a_df["timestamp_utc"] = pd.to_datetime(a_df["timestamp_utc"], utc=True)
+        p_df["timestamp_utc"] = pd.to_datetime(p_df["timestamp_utc"], utc=True)
         merged = pd.merge(
-            actuals_df,
-            predictions_df,
+            a_df,
+            p_df,
             on="timestamp_utc",
             how="inner",
         ).sort_values("timestamp_utc")
@@ -354,9 +358,13 @@ class Backtester:
             ValueError: If no data is available after the merge.
         """
         actuals_df, predictions_df = self.load_data()
+        a_df = actuals_df.copy()
+        p_df = predictions_df.copy()
+        a_df["timestamp_utc"] = pd.to_datetime(a_df["timestamp_utc"], utc=True)
+        p_df["timestamp_utc"] = pd.to_datetime(p_df["timestamp_utc"], utc=True)
         merged = pd.merge(
-            actuals_df,
-            predictions_df,
+            a_df,
+            p_df,
             on="timestamp_utc",
             how="inner",
         ).sort_values("timestamp_utc")

@@ -95,7 +95,7 @@ class OTEClient:
     def __init__(
         self,
         session: requests.Session | None = None,
-        timeout: int = 30,
+        timeout: int | tuple[int, int] = (10, 20),
     ) -> None:
         self._session: requests.Session = session or requests.Session()
         self._session.headers.update(
@@ -107,7 +107,7 @@ class OTEClient:
                 ),
             }
         )
-        self._timeout: int = timeout
+        self._timeout: int | tuple[int, int] = timeout
 
     # ------------------------------------------------------------------
     # Public API
@@ -137,15 +137,27 @@ class OTEClient:
             for r in records:
                 print(r["timestamp_utc"], r["price_eur_mwh"])
         """
-        # Preferred path: OTE's public JSON chart endpoint (real published prices).
-        try:
-            json_records = self._fetch_json_prices(date)
-            if json_records:
-                return json_records
-            logger.warning("OTE has not published day-ahead prices for %s yet.", date)
-            return []
-        except (requests.RequestException, ValueError, KeyError) as exc:
-            logger.warning("OTE JSON endpoint failed for %s: %s; trying HTML fallback.", date, exc)
+        # Preferred path: OTE's public JSON chart endpoint (real published prices), with retries.
+        last_json_exc: Exception | None = None
+        for attempt in range(1, _MAX_RETRIES + 1):
+            try:
+                json_records = self._fetch_json_prices(date)
+                if json_records:
+                    return json_records
+                logger.warning("OTE has not published day-ahead prices for %s yet.", date)
+                return []
+            except (requests.RequestException, ValueError, KeyError, TypeError, ZeroDivisionError) as exc:
+                last_json_exc = exc
+                logger.warning(
+                    "OTE JSON endpoint failed for %s (attempt %d/%d): %s",
+                    date,
+                    attempt,
+                    _MAX_RETRIES,
+                    exc,
+                )
+                if attempt < _MAX_RETRIES:
+                    time.sleep(_BACKOFF_SECONDS * attempt)
+        logger.warning("OTE JSON endpoint failed for %s (%s); trying HTML fallback.", date, last_json_exc)
 
         url = OTE_BASE_URL
         params = {"date": date.strftime("%Y-%m-%d")}
@@ -397,21 +409,18 @@ class OTEClient:
             # Not enough data – page structure differs or no data for this day
             return []
 
-        # Take the first 24 values (or 23 for DST fall-back days)
+        # Take the first 24 values (or 23 for DST spring-forward days)
         prices = prices[:24]
+        start_utc = datetime(
+            target_date.year,
+            target_date.month,
+            target_date.day,
+            tzinfo=_TZ_PRAGUE,
+        ).astimezone(_TZ_UTC)
         records: list[dict[str, Any]] = []
         for hour, price in enumerate(prices):
-            # Build a naive datetime in Prague time, then convert to UTC
-            naive_dt = datetime(
-                target_date.year,
-                target_date.month,
-                target_date.day,
-                hour,
-                0,
-                0,
-            )
-            local_dt = naive_dt.replace(tzinfo=_TZ_PRAGUE)
-            utc_dt = local_dt.astimezone(_TZ_UTC)
+            # Step on the UTC axis so DST transitions never produce duplicate timestamps.
+            utc_dt = start_utc + timedelta(hours=hour)
             records.append(
                 {
                     "timestamp_utc": utc_dt,
@@ -464,18 +473,17 @@ class OTEClient:
         # Clamp to plausible range
         prices = np.clip(raw_prices, 0.0, 500.0)
 
+        start_utc = datetime(
+            target_date.year,
+            target_date.month,
+            target_date.day,
+            tzinfo=_TZ_PRAGUE,
+        ).astimezone(_TZ_UTC)
         records: list[dict[str, Any]] = []
         for hour, price in enumerate(prices):
-            naive_dt = datetime(
-                target_date.year,
-                target_date.month,
-                target_date.day,
-                hour,
-                0,
-                0,
-            )
-            local_dt = naive_dt.replace(tzinfo=_TZ_PRAGUE)
-            utc_dt = local_dt.astimezone(_TZ_UTC)
+            # Step on the UTC axis so DST spring-forward days (e.g. 2027-03-28)
+            # never produce duplicate UTC timestamps.
+            utc_dt = start_utc + timedelta(hours=hour)
             records.append(
                 {
                     "timestamp_utc": utc_dt,

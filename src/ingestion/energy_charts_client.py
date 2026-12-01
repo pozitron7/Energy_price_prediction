@@ -39,15 +39,25 @@ _CHUNK_DAYS = 365
 class EnergyChartsClient:
     """Fetch hourly Czech solar / wind generation without an API token."""
 
-    def __init__(self, country: str = "cz", timeout: int = 60) -> None:
+    def __init__(
+        self,
+        country: str = "cz",
+        timeout: int | tuple[int, int] = (10, 30),
+        session: requests.Session | None = None,
+    ) -> None:
         """Create a client.
 
         Args:
             country: Energy-Charts country code (``"cz"``).
-            timeout: HTTP timeout in seconds.
+            timeout: HTTP timeout in seconds (or ``(connect, read)`` tuple).
+            session: Optional :class:`requests.Session`.
         """
         self.country = country
         self.timeout = timeout
+        self._session = session or requests.Session()
+        self._session.headers.update(
+            {"User-Agent": "EnergyPricePrediction/1.0 (research project)"}
+        )
 
     def fetch_generation(self, start_date: date, end_date: date) -> pd.DataFrame:
         """Fetch hourly solar and wind generation for a date range.
@@ -79,24 +89,48 @@ class EnergyChartsClient:
         params = {"country": self.country, "start": start.isoformat(), "end": end.isoformat()}
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
-                resp = requests.get(API_URL, params=params, timeout=self.timeout)
+                resp = self._session.get(API_URL, params=params, timeout=self.timeout)
+                if resp.status_code == 429:
+                    retry_after = float(resp.headers.get("Retry-After", 2 * attempt))
+                    logger.warning(
+                        "Energy-Charts %s..%s rate-limited (429, attempt %d/%d); waiting %.1fs.",
+                        start,
+                        end,
+                        attempt,
+                        _MAX_RETRIES,
+                        retry_after,
+                    )
+                    if attempt < _MAX_RETRIES:
+                        time.sleep(min(retry_after, 30.0))
+                        continue
                 resp.raise_for_status()
                 return self._parse(resp.json())
-            except (requests.RequestException, ValueError) as exc:
+            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Energy-Charts %s..%s attempt %d failed: %s", start, end, attempt, exc)
-                time.sleep(2 * attempt)
+                if attempt < _MAX_RETRIES:
+                    time.sleep(2 * attempt)
         return pd.DataFrame(columns=["timestamp_utc", "production_type", "actual_power_mw"])
 
     @staticmethod
     def _parse(payload: dict) -> pd.DataFrame:
         """Convert an Energy-Charts payload to hourly long-format rows."""
-        index = pd.to_datetime(payload["unix_seconds"], unit="s", utc=True)
+        if not isinstance(payload, dict):
+            return pd.DataFrame(columns=["timestamp_utc", "production_type", "actual_power_mw"])
+        unix_seconds = payload.get("unix_seconds")
+        production_types = payload.get("production_types")
+        if not unix_seconds or not production_types:
+            return pd.DataFrame(columns=["timestamp_utc", "production_type", "actual_power_mw"])
+
+        index = pd.to_datetime(unix_seconds, unit="s", utc=True)
         rows: list[pd.DataFrame] = []
-        for series in payload["production_types"]:
-            ptype = _SERIES_MAP.get(series["name"])
+        for series in production_types:
+            ptype = _SERIES_MAP.get(series.get("name", ""))
             if ptype is None:
                 continue
-            s = pd.Series(series["data"], index=index, dtype="float64").dropna()
+            data = series.get("data")
+            if not data or len(data) != len(index):
+                continue
+            s = pd.Series(data, index=index, dtype="float64").dropna()
             hourly = s.resample("h").mean().dropna()
             rows.append(
                 pd.DataFrame(

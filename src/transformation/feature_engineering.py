@@ -22,6 +22,7 @@ import logging
 import math
 from datetime import date, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import holidays
 import numpy as np
@@ -325,18 +326,25 @@ class FeatureEngineer:
             last_prices_df.set_index("timestamp_utc")["price_eur_mwh"]
             .sort_index()
         )
+        # Guard against duplicate timestamps (e.g. mixed market_type rows)
+        price_series = price_series[~price_series.index.duplicated(keep="last")]
 
-        # Extend index to include forecast timestamps (price = NaN for future)
+        # Build a complete hourly UTC grid so shift(24/48/168) is always exact hours
+        # even if there are gaps between history and forecast or across DST.
         all_idx = price_series.index.union(weather_avg.index)
-        price_full = price_series.reindex(all_idx)
+        if not all_idx.empty:
+            full_grid = pd.date_range(all_idx.min(), all_idx.max(), freq="h", tz="UTC")
+        else:
+            full_grid = all_idx
+        price_full = price_series.reindex(full_grid)
 
-        lag_df = pd.DataFrame(index=all_idx)
+        lag_df = pd.DataFrame(index=full_grid)
         lag_df["price_lag_24h"] = price_full.shift(24)
         lag_df["price_lag_48h"] = price_full.shift(48)
         lag_df["price_lag_168h"] = price_full.shift(168)
 
         # Keep only forecast timestamps
-        lag_df = lag_df.loc[weather_avg.index]
+        lag_df = lag_df.reindex(weather_avg.index)
 
         # ------------------------------------------------------------------
         # 3. Combine and add calendar / cyclic features
@@ -382,18 +390,31 @@ class FeatureEngineer:
         Returns:
             DataFrame with columns ``timestamp_utc``, ``price_eur_mwh``.
         """
-        query = "SELECT timestamp_utc, price_eur_mwh FROM raw_energy_prices WHERE market_type = 'day_ahead'"
-        params: dict = {}
-        if start_date:
-            query += " AND timestamp_utc >= :start_date"
-            params["start_date"] = start_date
-        if end_date:
-            query += " AND timestamp_utc <= :end_date"
-            params["end_date"] = end_date
-        query += " ORDER BY timestamp_utc"
+        def _query_for(market_type: str) -> pd.DataFrame:
+            query = (
+                "SELECT timestamp_utc, price_eur_mwh FROM raw_energy_prices "
+                "WHERE market_type = :market_type"
+            )
+            params: dict = {"market_type": market_type}
+            if start_date:
+                query += " AND timestamp_utc >= :start_date"
+                params["start_date"] = start_date.isoformat() if isinstance(start_date, date) else start_date
+            if end_date:
+                query += " AND timestamp_utc <= :end_date"
+                params["end_date"] = end_date.isoformat() if isinstance(end_date, date) else end_date
+            query += " ORDER BY timestamp_utc"
+            with engine.connect() as conn:
+                return pd.read_sql(text(query), conn, params=params)
 
-        with engine.connect() as conn:
-            df = pd.read_sql(text(query), conn, params=params)
+        df = _query_for("day_ahead")
+        if df.empty:
+            df_syn = _query_for("day_ahead_synthetic")
+            if not df_syn.empty:
+                logger.warning(
+                    "No 'day_ahead' prices found; falling back to %d 'day_ahead_synthetic' rows.",
+                    len(df_syn),
+                )
+                df = df_syn
         logger.debug("Loaded %d price rows.", len(df))
         return df
 
@@ -645,13 +666,20 @@ class FeatureEngineer:
             DataFrame with ``is_holiday`` (bool) column added.
         """
         df = df.copy()
+        tz_prague = ZoneInfo("Europe/Prague")
+        if len(df) == 0:
+            df["is_holiday"] = pd.Series(dtype=bool, index=df.index)
+            return df
+
         if isinstance(df.index, pd.DatetimeIndex):
-            years = list(df.index.year.unique())
+            ts_utc = df.index.tz_localize("UTC") if df.index.tz is None else df.index.tz_convert("UTC")
+            ts_local = ts_utc.tz_convert(tz_prague)
+            years = sorted({int(y) for y in ts_local.year.unique()})
             cz_holidays = holidays.country_holidays("CZ", years=years)
-            df["is_holiday"] = [ts.date() in cz_holidays for ts in df.index]
+            df["is_holiday"] = [ts.date() in cz_holidays for ts in ts_local]
         elif "timestamp_utc" in df.columns:
-            ts_series = pd.to_datetime(df["timestamp_utc"], utc=True)
-            years = list(ts_series.dt.year.unique())
+            ts_series = pd.to_datetime(df["timestamp_utc"], utc=True).dt.tz_convert(tz_prague)
+            years = sorted({int(y) for y in ts_series.dt.year.unique()})
             cz_holidays = holidays.country_holidays("CZ", years=years)
             df["is_holiday"] = [ts.date() in cz_holidays for ts in ts_series]
         else:

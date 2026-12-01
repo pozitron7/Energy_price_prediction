@@ -39,9 +39,10 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import requests
 from sqlalchemy.engine import Engine
@@ -105,13 +106,13 @@ class WeatherClient:
     def __init__(
         self,
         session: requests.Session | None = None,
-        timeout: int = 60,
+        timeout: int | tuple[int, int] = (10, 30),
     ) -> None:
         self._session: requests.Session = session or requests.Session()
         self._session.headers.update(
             {"User-Agent": "EnergyPricePrediction/1.0 (research project)"}
         )
-        self._timeout: int = timeout
+        self._timeout: int | tuple[int, int] = timeout
 
     # ------------------------------------------------------------------
     # Public API
@@ -150,7 +151,7 @@ class WeatherClient:
                 successful response.
         """
         # The archive API only serves data up to ~2 days ago; cap the range.
-        latest_available = date.today() - timedelta(days=2)
+        latest_available = datetime.now(timezone.utc).date() - timedelta(days=2)
         end_date = min(end_date, latest_available)
         if start_date > end_date:
             logger.warning("Requested range is beyond archive availability; nothing to fetch.")
@@ -162,7 +163,30 @@ class WeatherClient:
             end=end_date,
             is_forecast=False,
         )
-        data = self._get_with_retry(HISTORICAL_URL, params)
+        try:
+            data = self._get_with_retry(HISTORICAL_URL, params)
+        except requests.HTTPError as exc:
+            # Open-Meteo archive occasionally lags by 3-5 days and rejects very recent end_date with 400.
+            resp = getattr(exc.__cause__, "response", None) if exc.__cause__ else getattr(exc, "response", None)
+            if resp is not None and resp.status_code == 400:
+                older_end = min(end_date, latest_available - timedelta(days=3))
+                if start_date <= older_end < end_date:
+                    logger.warning(
+                        "Open-Meteo archive rejected end_date=%s with 400; retrying with end_date=%s.",
+                        end_date,
+                        older_end,
+                    )
+                    params = self._build_params(
+                        location=location,
+                        start=start_date,
+                        end=older_end,
+                        is_forecast=False,
+                    )
+                    data = self._get_with_retry(HISTORICAL_URL, params)
+                else:
+                    raise
+            else:
+                raise
         return self._parse_response(
             data=data, location=location, is_forecast=False
         )
@@ -188,7 +212,7 @@ class WeatherClient:
         Raises:
             requests.HTTPError: If all retries are exhausted.
         """
-        today = date.today()
+        today = datetime.now(timezone.utc).date()
         end = today + timedelta(days=days_ahead - 1)
         params = self._build_params(
             location=location,
@@ -211,17 +235,26 @@ class WeatherClient:
         locations: list[dict[str, Any]],
         start_date: date,
         end_date: date,
+        *,
+        allow_fallback: bool = True,
     ) -> pd.DataFrame:
         """Fetch historical weather for multiple locations and concatenate.
 
         Calls :meth:`fetch_historical` for every entry in *locations* and
-        vertically concatenates the results into a single DataFrame.
+        vertically concatenates the results into a single DataFrame.  If
+        individual locations fail due to transient API errors, they are
+        skipped so remaining Czech locations still provide coverage.  If all
+        locations fail and *allow_fallback* is ``True``, falls back to
+        :meth:`_generate_synthetic_weather` so the daily pipeline stays
+        operational.
 
         Args:
             locations: List of location dictionaries (see
                 :meth:`fetch_historical`).
             start_date: First day of the requested range (inclusive).
             end_date: Last day of the requested range (inclusive).
+            allow_fallback: When ``True`` (default), fall back to synthetic
+                weather if every location fails to fetch.
 
         Returns:
             Combined DataFrame for all locations, sorted by
@@ -236,6 +269,7 @@ class WeatherClient:
             df = client.fetch_all_locations(LOCATIONS, date(2024, 1, 1), date(2024, 1, 31))
         """
         frames: list[pd.DataFrame] = []
+        last_exc: Exception | None = None
         for loc in locations:
             logger.debug(
                 "Fetching historical weather for '%s' (%s → %s).",
@@ -243,11 +277,90 @@ class WeatherClient:
                 start_date,
                 end_date,
             )
-            df = self.fetch_historical(loc, start_date, end_date)
-            frames.append(df)
+            try:
+                df = self.fetch_historical(loc, start_date, end_date)
+                if not df.empty:
+                    frames.append(df)
+            except requests.RequestException as exc:
+                last_exc = exc
+                logger.warning(
+                    "Historical weather fetch failed for '%s': %s; continuing with remaining locations.",
+                    loc.get("name"),
+                    exc,
+                )
 
         if not frames:
-            return _empty_weather_df()
+            if last_exc is not None:
+                if not allow_fallback:
+                    raise last_exc
+                logger.warning(
+                    "All %d weather locations failed (%s); falling back to synthetic historical weather.",
+                    len(locations),
+                    last_exc,
+                )
+                latest_available = datetime.now(timezone.utc).date() - timedelta(days=2)
+                capped_end = min(end_date, latest_available)
+                if start_date > capped_end:
+                    return _empty_weather_df()
+                frames = [
+                    self._generate_synthetic_weather(loc, start_date, capped_end, is_forecast=False)
+                    for loc in locations
+                ]
+            else:
+                return _empty_weather_df()
+
+        combined = pd.concat(frames, ignore_index=True)
+        combined.sort_values(
+            ["location_name", "timestamp_utc"], inplace=True
+        )
+        combined.reset_index(drop=True, inplace=True)
+        return combined
+
+    def fetch_forecast_all_locations(
+        self,
+        locations: list[dict[str, Any]],
+        days_ahead: int = 3,
+        *,
+        allow_fallback: bool = True,
+    ) -> pd.DataFrame:
+        """Fetch weather forecasts for multiple locations with graceful fallback.
+
+        If one or more locations fail, the remaining Czech locations are used.
+        Only if all locations fail (and *allow_fallback* is ``True``) does this
+        method fall back to synthetic seasonal weather forecasts.
+        """
+        frames: list[pd.DataFrame] = []
+        last_exc: Exception | None = None
+        for loc in locations:
+            try:
+                df = self.fetch_forecast(loc, days_ahead=days_ahead)
+                if not df.empty:
+                    frames.append(df)
+            except requests.RequestException as exc:
+                last_exc = exc
+                logger.warning(
+                    "Forecast weather fetch failed for '%s': %s; continuing with remaining locations.",
+                    loc.get("name"),
+                    exc,
+                )
+
+        if not frames:
+            if last_exc is not None:
+                if not allow_fallback:
+                    raise last_exc
+                logger.warning(
+                    "All %d forecast locations failed (%s); falling back to synthetic weather forecast.",
+                    len(locations),
+                    last_exc,
+                )
+                today = datetime.now(timezone.utc).date()
+                end = today + timedelta(days=max(1, days_ahead) - 1)
+                frames = [
+                    self._generate_synthetic_weather(loc, today, end, is_forecast=True)
+                    for loc in locations
+                ]
+            else:
+                return _empty_weather_df()
 
         combined = pd.concat(frames, ignore_index=True)
         combined.sort_values(
@@ -368,6 +481,18 @@ class WeatherClient:
                 response = self._session.get(
                     url, params=params, timeout=self._timeout
                 )
+                if response.status_code == 429:
+                    retry_after = float(response.headers.get("Retry-After", backoff * 2))
+                    logger.warning(
+                        "Open-Meteo rate limit hit (429, attempt %d/%d). Waiting %.1fs.",
+                        attempt,
+                        _MAX_RETRIES,
+                        retry_after,
+                    )
+                    if attempt < _MAX_RETRIES:
+                        time.sleep(min(retry_after, 30.0))
+                        backoff *= 2
+                        continue
                 response.raise_for_status()
                 return response.json()  # type: ignore[return-value]
             except requests.RequestException as exc:
@@ -378,6 +503,10 @@ class WeatherClient:
                     _MAX_RETRIES,
                     exc,
                 )
+                # Do not retry client errors like 400/404 (except 408/429)
+                resp = getattr(exc, "response", None)
+                if resp is not None and 400 <= resp.status_code < 500 and resp.status_code not in {408, 429}:
+                    break
                 if attempt < _MAX_RETRIES:
                     time.sleep(backoff)
                     backoff *= 2  # exponential back-off
@@ -385,6 +514,53 @@ class WeatherClient:
         raise requests.HTTPError(
             f"All {_MAX_RETRIES} retries exhausted for {url}."
         ) from last_exc
+
+    def _generate_synthetic_weather(
+        self,
+        location: dict[str, Any],
+        start_date: date,
+        end_date: date,
+        *,
+        is_forecast: bool = False,
+    ) -> pd.DataFrame:
+        """Generate a deterministic seasonal Czech weather profile as a last-resort fallback."""
+        start_ts = pd.Timestamp(start_date, tz="UTC")
+        end_ts = pd.Timestamp(end_date, tz="UTC") + pd.Timedelta(hours=23)
+        timestamps = pd.date_range(start_ts, end_ts, freq="h", tz="UTC")
+        if timestamps.empty:
+            return _empty_weather_df()
+
+        seed = int(start_date.strftime("%Y%m%d")) + abs(hash(location.get("name", ""))) % 10_000
+        rng = np.random.default_rng(seed=seed)
+
+        doy = timestamps.dayofyear.to_numpy(dtype=float)
+        hour = timestamps.hour.to_numpy(dtype=float)
+        n = len(timestamps)
+
+        seasonal_temp = 9.0 + 11.0 * np.sin(2.0 * np.pi * (doy - 105.0) / 365.25)
+        diurnal_temp = 4.0 * np.sin(2.0 * np.pi * (hour - 9.0) / 24.0)
+        temp_c = np.round(seasonal_temp + diurnal_temp + rng.normal(0.0, 1.5, n), 2)
+
+        cloud_pct = np.clip(np.round(55.0 + rng.normal(0.0, 20.0, n)), 0, 100).astype(int)
+        wind_ms = np.clip(np.round(4.5 + rng.normal(0.0, 2.0, n), 2), 0.2, 25.0)
+
+        solar_amp = 250.0 + 450.0 * np.sin(np.pi * np.clip((doy - 80.0) / 365.25, 0.0, 1.0)) ** 2
+        daylight = np.exp(-((hour - 12.0) ** 2) / (2.0 * 3.2**2)) * ((hour >= 5) & (hour <= 19))
+        irradiance = np.clip(np.round(solar_amp * daylight * (1.0 - 0.6 * cloud_pct / 100.0), 2), 0.0, 1000.0)
+
+        return pd.DataFrame(
+            {
+                "timestamp_utc": timestamps,
+                "location_name": location.get("name", ""),
+                "latitude": location.get("latitude"),
+                "longitude": location.get("longitude"),
+                "temperature_c": temp_c,
+                "cloud_cover_pct": cloud_pct,
+                "wind_speed_10m": wind_ms,
+                "direct_normal_irradiance": irradiance,
+                "is_forecast": is_forecast,
+            }
+        )
 
     def _parse_response(
         self,
